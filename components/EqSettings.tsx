@@ -2,6 +2,7 @@ import React from 'react';
 import Switch from './Switch';
 import Icon from './Icon';
 import SpectrumAnalyzer from './SpectrumAnalyzer';
+import EqControls from './EqControls';
 
 
 interface EqSettingsProps {
@@ -15,11 +16,12 @@ interface EqSettingsProps {
     onToggleAmp: (enabled: boolean) => void;
     isDuckingEnabled: boolean;
     onToggleDucking: (enabled: boolean) => void;
+    isAiDjEnabled: boolean;
+    onToggleAiDj: (enabled: boolean) => void;
     onBack: () => void;
     analyserNode: AnalyserNode | null;
 }
 
-const EQ_FREQUENCIES = ['60', '250', '1k', '4k', '16k'];
 const AMP_GAIN_MIN = 0.5;
 const AMP_GAIN_MAX = 1.5;
 
@@ -27,6 +29,7 @@ const EqSettings: React.FC<EqSettingsProps> = ({
     bands, onEqChange, isEqEnabled, onToggleEq,
     ampGain, onAmpGainChange, isAmpEnabled, onToggleAmp,
     isDuckingEnabled, onToggleDucking,
+    isAiDjEnabled, onToggleAiDj,
     onBack, analyserNode
 }) => {
   return (
@@ -46,22 +49,7 @@ const EqSettings: React.FC<EqSettingsProps> = ({
                 <h3 className="text-xl font-semibold">5-Band Equalizer</h3>
                 <Switch label="EQ Enabled" checked={isEqEnabled} onChange={onToggleEq} accentColor="cyan" />
             </div>
-            <div className={`flex justify-around items-end h-48 transition-opacity duration-300 ${isEqEnabled ? 'opacity-100' : 'opacity-50 pointer-events-none'}`}>
-                {bands.map((gain, index) => (
-                <div key={index} className="flex flex-col items-center">
-                    <div className="relative h-40 flex items-center">
-                        <input
-                        type="range" min="-20" max="20" step="1" value={gain}
-                        onChange={(e) => onEqChange(index, Number(e.target.value))}
-                        className="appearance-none w-2 h-40 bg-gray-700 rounded-full cursor-pointer eq-slider"
-                        style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
-                        disabled={!isEqEnabled}
-                        />
-                    </div>
-                    <span className="text-sm text-gray-400 mt-3">{EQ_FREQUENCIES[index]}</span>
-                </div>
-                ))}
-            </div>
+            <EqControls bands={bands} onEqChange={onEqChange} isEnabled={isEqEnabled} />
             </div>
             
             {/* Amp Section */}
@@ -91,6 +79,12 @@ const EqSettings: React.FC<EqSettingsProps> = ({
             </div>
             <p className="text-sm text-gray-400 mt-2 pl-16">
                 Automatically lowers volume when voice-like frequencies are detected in the audio.
+            </p>
+            <div className="flex items-center mt-4">
+                <Switch label="AI DJ Announcer" checked={isAiDjEnabled} onChange={onToggleAiDj} accentColor="purple" />
+            </div>
+            <p className="text-sm text-gray-400 mt-2 pl-16">
+                Let an AI DJ introduce your songs and radio stations.
             </p>
         </div>
 

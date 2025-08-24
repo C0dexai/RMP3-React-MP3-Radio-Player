@@ -24,6 +24,13 @@ interface MusicPlayerProps {
   onToggleAmp: (enabled: boolean) => void;
   analyserNode: AnalyserNode | null;
   onGenerateStory: () => void;
+  isVolumeDucked: boolean;
+  isAiDjSpeaking: boolean;
+  onGenerateAiDj: () => void;
+  isAiDjThinking: boolean;
+  onGenerateCoverArt: () => void;
+  isGeneratingArt: boolean;
+  onToggleVisualizer: () => void;
 }
 
 const formatTime = (time: number) => {
@@ -48,7 +55,8 @@ const MusicPlayer: React.FC<MusicPlayerProps> = ({
   currentTime, duration, onSeek, 
   volume, isMuted, onVolumeChange, onMuteToggle,
   onEqAmpSettings, isEqEnabled, onToggleEq, isAmpEnabled, onToggleAmp,
-  analyserNode, onGenerateStory
+  analyserNode, onGenerateStory, isVolumeDucked, isAiDjSpeaking, onGenerateAiDj,
+  isAiDjThinking, onGenerateCoverArt, isGeneratingArt, onToggleVisualizer
 }) => {
   const [shareStatus, setShareStatus] = useState<'idle' | 'copied'>('idle');
 
@@ -91,16 +99,21 @@ const MusicPlayer: React.FC<MusicPlayerProps> = ({
         <div className="flex items-center justify-between">
             {/* Left Section: Track Info & Analyzer */}
             <div className="flex items-center gap-4 w-1/3 min-w-0">
-                {analyserNode && (
-                    <div className="w-14 h-14 bg-black rounded-md flex-shrink-0 overflow-hidden">
+                <div className="w-14 h-14 bg-black rounded-md flex-shrink-0 overflow-hidden relative flex items-center justify-center">
+                    {isGeneratingArt ? (
+                        <div className="w-full h-full border-2 border-purple-500/50 rounded-md flex items-center justify-center">
+                            <div className="w-6 h-6 border-2 border-dashed border-purple-400 rounded-full animate-spin"></div>
+                        </div>
+                    ) : track.coverArt ? (
+                        <img src={track.coverArt} alt={`${track.name} cover art`} className="w-full h-full object-cover" />
+                    ) : analyserNode ? (
                         <SpectrumAnalyzer analyserNode={analyserNode} isMuted={isMuted || !isPlaying} />
-                    </div>
-                )}
-                {!analyserNode && (
-                    <div className="w-14 h-14 bg-gray-800 rounded-md flex-shrink-0 flex items-center justify-center">
-                        <Icon name={track.type === 'stream' ? 'radio' : 'music-note'} className="w-8 h-8 text-gray-500"/>
-                    </div>
-                )}
+                    ) : (
+                        <div className="w-14 h-14 bg-gray-800 rounded-md flex-shrink-0 flex items-center justify-center">
+                            <Icon name={track.type === 'stream' ? 'radio' : 'music-note'} className="w-8 h-8 text-gray-500"/>
+                        </div>
+                    )}
+                </div>
                 <div className="overflow-hidden">
                     <p className="font-bold text-white truncate" title={track.name}>{track.name}</p>
                     <p className="text-sm text-gray-400 truncate" title={track.artist}>{track.artist}</p>
@@ -122,6 +135,15 @@ const MusicPlayer: React.FC<MusicPlayerProps> = ({
 
             {/* Right Section: Volume & Extras */}
             <div className="flex items-center gap-3 w-1/3 justify-end">
+                {isVolumeDucked && (
+                  <div className={`px-2 py-1 text-xs font-bold text-black rounded-md animate-pulse ${
+                      isAiDjSpeaking 
+                      ? 'bg-purple-400 shadow-[0_0_8px_var(--neon-purple)]' 
+                      : 'bg-green-400 shadow-[0_0_8px_var(--neon-green)]'
+                  }`}>
+                      {isAiDjSpeaking ? 'AI DJ' : 'DUCKING'}
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                     <button onClick={() => onToggleEq(!isEqEnabled)} className={`px-2 py-1 text-xs rounded-md border transition-all ${isEqEnabled ? 'bg-cyan-500/80 border-cyan-400 text-black font-bold shadow-[0_0_5px_var(--neon-cyan)]' : 'border-gray-600 text-gray-400 hover:border-cyan-400/50 hover:text-white'}`} title="Toggle EQ">EQ</button>
                     <button onClick={() => onToggleAmp(!isAmpEnabled)} className={`px-2 py-1 text-xs rounded-md border transition-all ${isAmpEnabled ? 'bg-purple-500/80 border-purple-400 text-black font-bold shadow-[0_0_5px_var(--neon-purple)]' : 'border-gray-600 text-gray-400 hover:border-purple-500/50 hover:text-white'}`} title="Toggle Amp">AMP</button>
@@ -133,10 +155,34 @@ const MusicPlayer: React.FC<MusicPlayerProps> = ({
                         {shareStatus === 'copied' && <span className="absolute -top-7 right-0 text-xs bg-green-500 text-white px-2 py-1 rounded">Copied!</span>}
                     </button>
                 )}
+                 <button 
+                  onClick={onGenerateCoverArt} 
+                  className="p-2 rounded-full hover:bg-white/10 transition-colors text-gray-300 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed" 
+                  title="Generate Cover Art"
+                  disabled={!!track.coverArt || isGeneratingArt}
+                >
+                    <Icon name="image" className="w-5 h-5" />
+                </button>
+                 <button
+                    onClick={onGenerateAiDj}
+                    className="p-2 rounded-full hover:bg-white/10 transition-colors text-gray-300 hover:text-white relative flex items-center justify-center disabled:opacity-70 disabled:cursor-not-allowed"
+                    title="Trigger AI DJ"
+                    disabled={isAiDjThinking}
+                  >
+                    {isAiDjThinking ? (
+                        <div className="w-5 h-5 border-2 border-dashed border-purple-400 rounded-full animate-spin"></div>
+                    ) : (
+                        <Icon name="robot" className={`w-5 h-5 transition-colors ${isAiDjSpeaking ? 'text-purple-400 animate-pulse' : ''}`} style={{filter: isAiDjSpeaking ? 'drop-shadow(0 0 5px var(--neon-purple))' : 'none'}}/>
+                    )}
+                </button>
                 <button onClick={onGenerateStory} className="p-2 rounded-full hover:bg-white/10 transition-colors text-gray-300 hover:text-white" title="Generate Story">
                     <Icon name="book" className="w-5 h-5" />
                 </button>
                 
+                <button onClick={onToggleVisualizer} className="p-2 rounded-full hover:bg-white/10 transition-colors text-gray-300 hover:text-white" title="Open Visualizer">
+                    <Icon name="expand" className="w-5 h-5" />
+                </button>
+
                 <button onClick={onEqAmpSettings} className="p-2 rounded-full hover:bg-white/10 transition-colors text-gray-300 hover:text-white" title="EQ/Amp Settings">
                     <Icon name="settings" className="w-5 h-5" />
                 </button>

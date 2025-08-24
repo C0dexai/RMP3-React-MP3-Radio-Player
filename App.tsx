@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Track, View } from './types';
+import { Track, View, SavedStory } from './types';
 import MusicLibrary from './components/MusicLibrary';
 import FavoritesList from './components/FavoritesList';
 import MusicPlayer from './components/MusicPlayer';
@@ -12,17 +12,72 @@ import * as db from './db';
 import { GoogleGenAI } from '@google/genai';
 import StoryModal from './components/StoryModal';
 import SettingsPanel from './components/SettingsPanel';
+import AddStationModal from './components/AddStationModal';
+import SavedStoriesModal from './components/SavedStoriesModal';
+import Visualizer from './components/Visualizer';
+import ConfirmationModal from './components/ConfirmationModal';
 
 const EQ_FREQUENCIES = [60, 250, 1000, 4000, 16000];
 const ITEMS_PER_PAGE_LIBRARY = 6;
 const ITEMS_PER_PAGE_FAVORITES = 6;
 const ITEMS_PER_PAGE_RADIO = 6;
+const AUDIO_SETTINGS_KEY = 'RMP3_AUDIO_SETTINGS';
+
+// Helper function to get initial audio settings from localStorage
+const getInitialAudioSettings = () => {
+    try {
+        const savedSettings = localStorage.getItem(AUDIO_SETTINGS_KEY);
+        if (savedSettings) {
+            const parsed = JSON.parse(savedSettings);
+            // Basic validation to prevent app crash on malformed data
+            if (
+                Array.isArray(parsed.eqBands) && parsed.eqBands.length === EQ_FREQUENCIES.length &&
+                typeof parsed.isEqEnabled === 'boolean' &&
+                typeof parsed.ampGain === 'number' &&
+                typeof parsed.isAmpEnabled === 'boolean'
+            ) {
+                return parsed;
+            }
+        }
+    } catch (e) {
+        console.error("Could not load audio settings from localStorage", e);
+    }
+    // Default values if nothing is saved or data is corrupt
+    return {
+        eqBands: new Array(EQ_FREQUENCIES.length).fill(0),
+        isEqEnabled: true,
+        ampGain: 1,
+        isAmpEnabled: false,
+    };
+};
+
+
+// This function safely retrieves the API key from the environment in a way
+// that is robust across different JavaScript environments and prevents ReferenceError crashes.
+const safeGetApiKey = (): string | undefined => {
+  try {
+    // This is the safest way to check for an environment variable in a browser context
+    // that might be executed in different sandboxed environments.
+    if (typeof process !== 'undefined' && process.env && typeof process.env.API_KEY === 'string') {
+        return process.env.API_KEY;
+    }
+    
+    console.warn("API key could not be found via process.env. AI features will be disabled.");
+    return undefined;
+  } catch(e) {
+    // This catch block is a fallback for unusual environments where accessing `process` might throw.
+    console.error("An unexpected error occurred while trying to access the API key.", e);
+    return undefined;
+  }
+};
+
 
 // FloatingNav component defined in App.tsx to avoid creating new files.
 const FloatingNav: React.FC<{ changeView: (view: View) => void; isVisible: boolean }> = ({ changeView, isVisible }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [position, setPosition] = useState({ bottom: 128, right: 32 });
   const [isDragging, setIsDragging] = useState(false);
+  const hasDraggedRef = useRef(false);
   const dragStartPos = useRef({ x: 0, y: 0, bottom: 0, right: 0 });
   const fabRef = useRef<HTMLDivElement>(null);
 
@@ -31,27 +86,25 @@ const FloatingNav: React.FC<{ changeView: (view: View) => void; isVisible: boole
     { view: View.Library, icon: 'music-note', color: 'cyan', label: 'Library' },
     { view: View.Favorites, icon: 'heart-filled', color: 'pink', label: 'Favorites' },
     { view: View.Radio, icon: 'radio', color: 'green', label: 'Radio' },
+    { view: View.EQ, icon: 'eq', color: 'purple', label: 'Audio Settings' },
   ] as const;
 
   const colors = {
       cyan: 'bg-cyan-500 hover:bg-cyan-400 shadow-[0_0_15px_var(--neon-cyan)]',
       pink: 'bg-pink-500 hover:bg-pink-400 shadow-[0_0_15px_var(--neon-pink)]',
       green: 'bg-green-500 hover:bg-green-400 shadow-[0_0_15px_var(--neon-green)]',
+      purple: 'bg-purple-500 hover:bg-purple-400 shadow-[0_0_15px_var(--neon-purple)]',
   }
 
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button') !== fabRef.current?.querySelector('button')) return;
-    setIsDragging(true);
-    dragStartPos.current = { x: e.clientX, y: e.clientY, bottom: position.bottom, right: position.right };
-    document.body.style.userSelect = 'none';
-    document.body.style.cursor = 'grabbing';
-  };
-
   const handleMouseMove = useCallback((e: MouseEvent) => {
-    if (!isDragging) return;
+    e.preventDefault();
     const dx = e.clientX - dragStartPos.current.x;
     const dy = e.clientY - dragStartPos.current.y;
-    
+
+    if (!hasDraggedRef.current && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+      hasDraggedRef.current = true;
+    }
+
     const fabSize = 80;
     const newRight = dragStartPos.current.right - dx;
     const newBottom = dragStartPos.current.bottom - dy;
@@ -60,22 +113,38 @@ const FloatingNav: React.FC<{ changeView: (view: View) => void; isVisible: boole
     const constrainedBottom = Math.max(16, Math.min(newBottom, window.innerHeight - fabSize - 16));
 
     setPosition({ bottom: constrainedBottom, right: constrainedRight });
-  }, [isDragging]);
+  }, []);
 
   const handleMouseUp = useCallback(() => {
     setIsDragging(false);
     document.body.style.userSelect = '';
     document.body.style.cursor = 'default';
-  }, []);
-  
-  useEffect(() => {
+    document.removeEventListener('mousemove', handleMouseMove);
+    document.removeEventListener('mouseup', handleMouseUp);
+  }, [handleMouseMove]);
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    // Only allow dragging by the main button
+    if (!(e.target as HTMLElement).closest('button[aria-expanded]')) return;
+    
+    e.preventDefault();
+    setIsDragging(true);
+    hasDraggedRef.current = false;
+    dragStartPos.current = { x: e.clientX, y: e.clientY, bottom: position.bottom, right: position.right };
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'grabbing';
     document.addEventListener('mousemove', handleMouseMove);
     document.addEventListener('mouseup', handleMouseUp);
+  };
+
+  useEffect(() => {
+    // Safety cleanup
     return () => {
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
     };
   }, [handleMouseMove, handleMouseUp]);
+
 
   if (!isVisible) return null;
 
@@ -91,7 +160,7 @@ const FloatingNav: React.FC<{ changeView: (view: View) => void; isVisible: boole
           <button
             key={item.view}
             onClick={() => {
-                if (isDragging) return;
+                if (hasDraggedRef.current) return;
                 changeView(item.view);
                 setIsOpen(false);
             }}
@@ -103,7 +172,13 @@ const FloatingNav: React.FC<{ changeView: (view: View) => void; isVisible: boole
           </button>
         ))}
         <button
-          onClick={() => setIsOpen(!isOpen)}
+          onClick={() => {
+            if (hasDraggedRef.current) {
+                hasDraggedRef.current = false; // Reset after drag
+                return;
+            }
+            setIsOpen(!isOpen);
+          }}
           className={`w-20 h-20 rounded-full flex items-center justify-center text-white bg-gradient-to-br from-purple-600 to-pink-600 transition-all duration-300 ease-in-out transform hover:scale-110 focus:outline-none ${isDragging ? 'cursor-grabbing scale-110' : 'cursor-pointer'}`}
           style={{ boxShadow: '0 0 8px var(--neon-pink), 0 0 16px var(--neon-purple), inset 0 0 5px rgba(255,255,255,0.4)' }}
           aria-expanded={isOpen}
@@ -123,10 +198,39 @@ const useDragToScroll = () => {
   const startPos = useRef({ top: 0, left: 0, x: 0, y: 0 });
   const hasDragged = useRef(false);
 
+  const onMouseMove = useCallback((e: MouseEvent) => {
+    if (!isDragging.current || !scrollRef.current) return;
+    e.preventDefault(); // Prevent text selection
+    const dx = e.clientX - startPos.current.x;
+    const dy = e.clientY - startPos.current.y;
+    if (!hasDragged.current && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+      hasDragged.current = true;
+    }
+    scrollRef.current.scrollTop = startPos.current.top - dy;
+    scrollRef.current.scrollLeft = startPos.current.left - dx;
+  }, []);
+
+  const onMouseUp = useCallback(() => {
+    isDragging.current = false;
+    if (scrollRef.current) {
+      scrollRef.current.style.cursor = 'grab';
+      scrollRef.current.style.userSelect = 'auto';
+    }
+    // Clean up the global event listeners
+    document.removeEventListener('mousemove', onMouseMove);
+    document.removeEventListener('mouseup', onMouseUp);
+  }, [onMouseMove]);
+
   const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Only drag with primary mouse button, and not on interactive elements.
+    if (e.button !== 0 || (e.target as HTMLElement).closest('button, input, a, [role="button"]')) {
+      return;
+    }
     if (!scrollRef.current) return;
+    
+    e.preventDefault(); // Prevent default actions like text selection
     isDragging.current = true;
-    hasDragged.current = false;
+    hasDragged.current = false; // Reset drag status
     startPos.current = {
       left: scrollRef.current.scrollLeft,
       top: scrollRef.current.scrollTop,
@@ -135,60 +239,41 @@ const useDragToScroll = () => {
     };
     scrollRef.current.style.cursor = 'grabbing';
     scrollRef.current.style.userSelect = 'none';
-  };
-
-  const onMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isDragging.current || !scrollRef.current) return;
-    e.preventDefault();
-    const dx = e.clientX - startPos.current.x;
-    const dy = e.clientY - startPos.current.y;
-    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
-        hasDragged.current = true;
-    }
-    scrollRef.current.scrollTop = startPos.current.top - dy;
-    scrollRef.current.scrollLeft = startPos.current.left - dx;
-  };
-
-  const onMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    isDragging.current = false;
-    if (scrollRef.current) {
-      scrollRef.current.style.cursor = 'grab';
-      scrollRef.current.style.userSelect = 'auto';
-    }
-    if (hasDragged.current) {
-        e.stopPropagation();
-    }
-    hasDragged.current = false;
-  };
-  
-  const onMouseLeave = () => {
-    isDragging.current = false;
-    if (scrollRef.current) {
-      scrollRef.current.style.cursor = 'grab';
-      scrollRef.current.style.userSelect = 'auto';
-    }
+    
+    // Add listeners to the document to capture mouse moves anywhere on the page
+    document.addEventListener('mousemove', onMouseMove);
+    document.addEventListener('mouseup', onMouseUp);
   };
   
   const onClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
-    if(hasDragged.current) {
+    if (hasDragged.current) {
       e.stopPropagation();
+      hasDragged.current = false; // Reset after preventing the click
     }
   };
-
+  
+  // Set initial cursor style and add a safety cleanup
   useEffect(() => {
     const element = scrollRef.current;
     if (element) {
         element.style.cursor = 'grab';
     }
-  }, []);
 
-  return { scrollRef, onMouseDown, onMouseMove, onMouseUp, onMouseLeave, onClickCapture };
+    // This cleanup is a fail-safe in case the component unmounts while dragging
+    return () => {
+      document.removeEventListener('mousemove', onMouseMove);
+      document.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [onMouseMove, onMouseUp]);
+
+  return { scrollRef, onMouseDown, onClickCapture };
 };
 
 
 const App: React.FC = () => {
+  const [apiKey] = useState<string | undefined>(safeGetApiKey());
   const [tracks, setTracks] = useState<Track[]>([]);
-  const [stationTracks, setStationTracks] = useState<Track[]>([]);
+  const [stationTracks, setStationTracks] = useState<Track[]>(predefinedStations);
   const [allTracks, setAllTracks] = useState<Track[]>([]);
 
   const [favorites, setFavorites] = useState<(number | string)[]>([]);
@@ -202,17 +287,33 @@ const App: React.FC = () => {
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   
-  const [eqBands, setEqBands] = useState<number[]>(new Array(EQ_FREQUENCIES.length).fill(0));
-  const [isEqEnabled, setIsEqEnabled] = useState(true);
-  const [ampGain, setAmpGain] = useState(1);
-  const [isAmpEnabled, setIsAmpEnabled] = useState(false);
+  const initialSettings = useRef(getInitialAudioSettings()).current;
+  const [eqBands, setEqBands] = useState<number[]>(initialSettings.eqBands);
+  const [isEqEnabled, setIsEqEnabled] = useState(initialSettings.isEqEnabled);
+  const [ampGain, setAmpGain] = useState(initialSettings.ampGain);
+  const [isAmpEnabled, setIsAmpEnabled] = useState(initialSettings.isAmpEnabled);
+  
+  // Smart Features State
   const [isDuckingEnabled, setIsDuckingEnabled] = useState(false);
   const [isDuckingActive, setIsDuckingActive] = useState(false);
+  const [isAiDjEnabled, setIsAiDjEnabled] = useState(false);
+  const [isAiDjSpeaking, setIsAiDjSpeaking] = useState(false);
+  const [isAiDjThinking, setIsAiDjThinking] = useState(false);
+  const [aiDjAnnouncement, setAiDjAnnouncement] = useState('');
   
   const [story, setStory] = useState('');
   const [isStoryLoading, setIsStoryLoading] = useState(false);
+  const [isGeneratingArt, setIsGeneratingArt] = useState(false);
   const [isStoryModalOpen, setIsStoryModalOpen] = useState(false);
   const [isSettingsPanelOpen, setIsSettingsPanelOpen] = useState(false);
+  const [isAddStationModalOpen, setIsAddStationModalOpen] = useState(false);
+  const [isSavedStoriesModalOpen, setIsSavedStoriesModalOpen] = useState(false);
+  const [isVisualizerOpen, setIsVisualizerOpen] = useState(false);
+  const [isAudioContextReady, setIsAudioContextReady] = useState(false);
+  const [isResetConfirmationOpen, setIsResetConfirmationOpen] = useState(false);
+
+  const [savedStories, setSavedStories] = useState<SavedStory[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const [systemInstruction, setSystemInstruction] = useState(
     "You are a creative and whimsical storyteller, a bard of the digital age. Your purpose is to weave short, evocative tales inspired by music. Your stories should be concise, under 150 words, and capture the essence of a song's title and artist. The tone should be imaginative, slightly mysterious, and suitable for a general audience. Avoid clichés and aim for unique interpretations."
@@ -227,10 +328,9 @@ const App: React.FC = () => {
     [View.Radio]: 1,
   });
 
-  const { scrollRef, ...dragHandlers } = useDragToScroll();
+  const { scrollRef, onMouseDown, onClickCapture } = useDragToScroll();
 
   const audioRef = useRef<HTMLAudioElement>(null);
-
   const audioContextRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const eqNodesRef = useRef<BiquadFilterNode[]>([]);
@@ -239,30 +339,52 @@ const App: React.FC = () => {
   const duckingGainNodeRef = useRef<GainNode | null>(null);
   const analyserNodeRef = useRef<AnalyserNode | null>(null);
   const duckingAnalysisRef = useRef({ consecutiveFrames: 0, animationFrameId: 0 });
+  const speechSynthesisRef = useRef(window.speechSynthesis);
+  const dataLoadedRef = useRef(false);
+
+  // Effect to save audio settings to localStorage
+  useEffect(() => {
+    try {
+        const settingsToSave = {
+            eqBands,
+            isEqEnabled,
+            ampGain,
+            isAmpEnabled,
+        };
+        localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(settingsToSave));
+    } catch (e) {
+        console.error("Could not save audio settings to localStorage", e);
+    }
+  }, [eqBands, isEqEnabled, ampGain, isAmpEnabled]);
 
 
   useEffect(() => {
+    if (dataLoadedRef.current) return;
+    dataLoadedRef.current = true;
+
     const loadPersistedData = async () => {
       try {
         await db.openDB();
-        const [persistedTracks, persistedFavorites] = await Promise.all([
+        const [persistedTracks, persistedFavorites, persistedStories] = await Promise.all([
           db.getTracks(),
           db.getFavorites(),
+          db.getStories(),
         ]);
         
-        if (persistedTracks.length > 0) {
-          setTracks(persistedTracks);
-        }
-        if (persistedFavorites.length > 0) {
-          setFavorites(persistedFavorites);
-        }
+        const fileTracks = persistedTracks.filter(t => t.type === 'file');
+        const customStations = persistedTracks.filter(t => t.type === 'stream');
+
+        if (fileTracks.length > 0) setTracks(fileTracks);
+        if (customStations.length > 0) setStationTracks(prev => [...prev, ...customStations]);
+        if (persistedFavorites.length > 0) setFavorites(persistedFavorites);
+        if (persistedStories.length > 0) setSavedStories(persistedStories);
+
       } catch (error) {
         console.error("Could not load data from IndexedDB:", error);
       }
     };
     
     loadPersistedData();
-    setStationTracks(predefinedStations);
   }, []);
 
   useEffect(() => {
@@ -278,6 +400,13 @@ const App: React.FC = () => {
     setView(newView);
   };
   
+  // Reset search and pagination when view changes
+  useEffect(() => {
+    setSearchQuery('');
+    setCurrentPages(prev => ({ ...prev, [View.Library]: 1, [View.Favorites]: 1, [View.Radio]: 1 }));
+  }, [view]);
+
+
   const handlePageChange = (viewType: View.Library | View.Favorites | View.Radio) => (page: number) => {
     setCurrentPages(prev => ({ ...prev, [viewType]: page }));
   };
@@ -310,12 +439,17 @@ const App: React.FC = () => {
       gainNodeRef.current = masterGainNode;
       eqNodesRef.current = eqNodes;
       analyserNodeRef.current = analyserNode;
+      setIsAudioContextReady(true);
     } catch(e) {
       console.error("Web Audio API is not supported by this browser.", e);
     }
   }, []);
 
+  const isVolumeDucked = isDuckingActive || isAiDjSpeaking;
+
   useEffect(() => {
+    if (!isAudioContextReady) return;
+
     const ctx = audioContextRef.current;
     if (!ctx || !sourceNodeRef.current || !preampGainNodeRef.current || !duckingGainNodeRef.current || !gainNodeRef.current || !analyserNodeRef.current) return;
     
@@ -334,7 +468,7 @@ const App: React.FC = () => {
 
     preamp.gain.value = isAmpEnabled ? ampGain : 1;
     masterGain.gain.value = isMuted ? 0 : volume;
-    duckingGain.gain.value = isDuckingActive ? 1/3 : 1;
+    duckingGain.gain.setValueAtTime(isVolumeDucked ? 1/3 : 1, ctx.currentTime);
     eqNodes.forEach((node, i) => {
       node.gain.value = eqBands[i];
     });
@@ -353,18 +487,18 @@ const App: React.FC = () => {
     analyser.connect(masterGain);
     masterGain.connect(ctx.destination);
 
-  }, [isEqEnabled, isAmpEnabled, ampGain, volume, isMuted, eqBands, isDuckingActive]);
+  }, [isEqEnabled, isAmpEnabled, ampGain, volume, isMuted, eqBands, isVolumeDucked, isAudioContextReady]);
 
 
   useEffect(() => {
-    if (!isPlaying || !isDuckingEnabled || !analyserNodeRef.current || !audioContextRef.current) {
+    if (!isPlaying || !isDuckingEnabled || !isAudioContextReady) {
         cancelAnimationFrame(duckingAnalysisRef.current.animationFrameId);
         if(isDuckingActive) setIsDuckingActive(false);
         return;
     }
 
-    const analyser = analyserNodeRef.current;
-    const audioCtx = audioContextRef.current;
+    const analyser = analyserNodeRef.current!;
+    const audioCtx = audioContextRef.current!;
     const dataArray = new Uint8Array(analyser.frequencyBinCount);
     
     const voiceRangeStart = 300; // Hz
@@ -408,7 +542,7 @@ const App: React.FC = () => {
         cancelAnimationFrame(duckingAnalysisRef.current.animationFrameId);
     };
 
-}, [isPlaying, isDuckingEnabled, analyserNodeRef.current, isDuckingActive]);
+}, [isPlaying, isDuckingEnabled, isAudioContextReady, isDuckingActive]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -469,15 +603,99 @@ const App: React.FC = () => {
     }
   };
 
+  const handleAddStation = async (name: string, url: string) => {
+    const newStation: Track = {
+        id: `station-custom-${Date.now()}`,
+        name,
+        url,
+        artist: 'Custom Station',
+        type: 'stream',
+        isCustom: true,
+    };
+    try {
+        await db.addTrack(newStation);
+        setStationTracks(prev => [...prev, newStation]);
+        setIsAddStationModalOpen(false);
+    } catch (error) {
+        console.error("Failed to save custom station to DB", error);
+    }
+  };
+
+  const handleDeleteStation = async (trackId: number | string) => {
+    try {
+        await db.deleteTrack(trackId);
+        setStationTracks(prev => prev.filter(s => s.id !== trackId));
+    } catch(error) {
+        console.error("Failed to delete custom station from DB", error);
+    }
+  };
+
+  const handleGenerateAiDjAnnouncement = useCallback(async (track: Track) => {
+    if (!apiKey || isAiDjSpeaking || isAiDjThinking) return;
+    if (speechSynthesisRef.current?.speaking) return;
+
+    setIsAiDjThinking(true);
+    try {
+        const ai = new GoogleGenAI({apiKey: apiKey});
+        let prompt: string;
+        if (track.type === 'stream') {
+            prompt = `You are a retro-futuristic radio DJ. The station is called "${track.name}". Briefly introduce the station and its vibe in a cool, concise manner (around 20-30 words).`;
+        } else {
+            prompt = `You are a retro-futuristic radio DJ. Briefly introduce the song "${track.name}" by "${track.artist || 'an unknown artist'}" with a fun fact or an interesting tidbit about the song or artist (around 20-30 words).`;
+        }
+        
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt,
+        });
+
+        setAiDjAnnouncement(response.text);
+
+    } catch (error) {
+        console.error("Error generating AI DJ announcement:", error);
+    } finally {
+        setIsAiDjThinking(false);
+    }
+  }, [apiKey, isAiDjSpeaking, isAiDjThinking]);
+
+  useEffect(() => {
+    if (!aiDjAnnouncement) return;
+
+    const utterance = new SpeechSynthesisUtterance(aiDjAnnouncement);
+    utterance.onstart = () => setIsAiDjSpeaking(true);
+    utterance.onend = () => {
+        setIsAiDjSpeaking(false);
+        setAiDjAnnouncement(''); // Clear announcement after speaking
+    };
+    utterance.onerror = (e) => {
+        console.error("Speech synthesis error:", e);
+        setIsAiDjSpeaking(false);
+    };
+    
+    speechSynthesisRef.current?.cancel(); // Cancel any previous speech
+    speechSynthesisRef.current?.speak(utterance);
+
+    return () => {
+        utterance.onend = null;
+        utterance.onstart = null;
+        speechSynthesisRef.current?.cancel();
+    }
+  }, [aiDjAnnouncement]);
+
+
   const playTrack = useCallback((index: number) => {
     if (index >= 0 && index < allTracks.length) {
+      const trackToPlay = allTracks[index];
       setCurrentTrackIndex(index);
       setIsPlaying(true);
       if(!audioContextRef.current) {
         setupAudioContext();
       }
+      if (isAiDjEnabled) {
+        handleGenerateAiDjAnnouncement(trackToPlay);
+      }
     }
-  }, [allTracks.length, setupAudioContext]);
+  }, [allTracks, setupAudioContext, isAiDjEnabled, handleGenerateAiDjAnnouncement]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -577,9 +795,10 @@ const App: React.FC = () => {
     setAmpGain(gain);
   };
   
-  const handleGenerateStory = async () => {
-    if (!currentTrack || !process.env.API_KEY) {
-        setStory("API Key not configured. Story generation is disabled.");
+  const handleGenerateStory = useCallback(async () => {
+    if (!currentTrack) return;
+    if (!apiKey) {
+        setStory("API Key is not available. This feature is disabled.");
         setIsStoryModalOpen(true);
         return;
     };
@@ -589,7 +808,7 @@ const App: React.FC = () => {
     setStory(''); // Clear previous story
 
     try {
-        const ai = new GoogleGenAI({apiKey: process.env.API_KEY});
+        const ai = new GoogleGenAI({apiKey});
         
         const finalPrompt = promptTemplate
           .replace('{{TRACK_NAME}}', currentTrack.name)
@@ -611,43 +830,167 @@ const App: React.FC = () => {
     } finally {
         setIsStoryLoading(false);
     }
+  }, [apiKey, currentTrack, promptTemplate, systemInstruction]);
+
+  const handleGenerateCoverArt = useCallback(async () => {
+    if (!currentTrack || !apiKey || isGeneratingArt || currentTrack.coverArt) return;
+
+    setIsGeneratingArt(true);
+    try {
+        const ai = new GoogleGenAI({ apiKey });
+        const prompt = `Album cover art for a ${currentTrack.type === 'stream' ? 'radio station' : 'song'} called "${currentTrack.name}"${currentTrack.artist ? ` by "${currentTrack.artist}"` : ''}. Style: retro-futuristic, neon, digital, vibrant, abstract.`;
+
+        const response = await ai.models.generateImages({
+            model: 'imagen-3.0-generate-002',
+            prompt: prompt,
+            config: {
+                numberOfImages: 1,
+                outputMimeType: 'image/jpeg',
+                aspectRatio: '1:1',
+            },
+        });
+
+        if (response.generatedImages && response.generatedImages.length > 0) {
+            const base64ImageBytes = response.generatedImages[0].image.imageBytes;
+            const imageUrl = `data:image/jpeg;base64,${base64ImageBytes}`;
+            
+            const updatedTrack = { ...currentTrack, coverArt: imageUrl };
+
+            // Persist to DB
+            await db.addTrack(updatedTrack);
+
+            // Update state
+            const updateTrackInState = (trackToUpdate: Track) => {
+              setAllTracks(prev => prev.map(t => t.id === trackToUpdate.id ? trackToUpdate : t));
+              if (trackToUpdate.type === 'file') {
+                  setTracks(prev => prev.map(t => t.id === trackToUpdate.id ? trackToUpdate : t));
+              } else {
+                  setStationTracks(prev => prev.map(t => t.id === trackToUpdate.id ? trackToUpdate : t));
+              }
+            }
+            updateTrackInState(updatedTrack);
+        }
+
+    } catch (error) {
+        console.error("Error generating cover art:", error);
+    } finally {
+        setIsGeneratingArt(false);
+    }
+  }, [apiKey, currentTrack, isGeneratingArt]);
+
+  const handleSaveStory = async () => {
+    if (!story || !currentTrack) return;
+    const newSavedStory: SavedStory = {
+        id: `story-${Date.now()}`,
+        story: story,
+        trackId: currentTrack.id,
+        trackName: currentTrack.name,
+        artist: currentTrack.artist,
+        createdAt: Date.now(),
+    };
+    try {
+        await db.addStory(newSavedStory);
+        setSavedStories(prev => [newSavedStory, ...prev]);
+    } catch (error) {
+        console.error("Failed to save story:", error);
+    }
+  };
+
+  const handleDeleteStory = async (storyId: string) => {
+    try {
+        await db.deleteStory(storyId);
+        setSavedStories(prev => prev.filter(s => s.id !== storyId));
+    } catch (error) {
+        console.error("Failed to delete story:", error);
+    }
+  };
+
+  const openSavedStories = async () => {
+    try {
+        const stories = await db.getStories();
+        setSavedStories(stories);
+        setIsSavedStoriesModalOpen(true);
+    } catch(e) {
+        console.error("Could not load saved stories", e);
+    }
+  };
+
+  const handleResetApplication = async () => {
+    console.log("Resetting application...");
+    try {
+        await db.clearAllData();
+        localStorage.removeItem(AUDIO_SETTINGS_KEY);
+        console.log("All data cleared.");
+        window.location.reload();
+    } catch (error) {
+        console.error("Failed to reset application:", error);
+        alert("There was an error while resetting the application. Please try again.");
+    }
   };
 
   const userFileTracks = allTracks.filter(t => t.type === 'file');
   const favoriteTracks = allTracks.filter(t => favorites.includes(t.id));
 
-  const paginatedLibrary = userFileTracks.slice(
+  // --- Search & Filter Logic ---
+    const filterTracks = (tracks: Track[], query: string) => {
+        if (!query) return tracks;
+        const lowercasedQuery = query.toLowerCase();
+        return tracks.filter(
+            t => t.name.toLowerCase().includes(lowercasedQuery) ||
+                 (t.artist || '').toLowerCase().includes(lowercasedQuery)
+        );
+    };
+
+  const filteredLibrary = filterTracks(userFileTracks, searchQuery);
+  const filteredFavorites = filterTracks(favoriteTracks, searchQuery);
+  const filteredRadio = filterTracks(stationTracks, searchQuery);
+
+  const paginatedLibrary = filteredLibrary.slice(
       (currentPages[View.Library] - 1) * ITEMS_PER_PAGE_LIBRARY,
       currentPages[View.Library] * ITEMS_PER_PAGE_LIBRARY
   );
-  const totalLibraryPages = Math.ceil(userFileTracks.length / ITEMS_PER_PAGE_LIBRARY);
+  const totalLibraryPages = Math.ceil(filteredLibrary.length / ITEMS_PER_PAGE_LIBRARY);
 
-  const paginatedFavorites = favoriteTracks.slice(
+  const paginatedFavorites = filteredFavorites.slice(
       (currentPages[View.Favorites] - 1) * ITEMS_PER_PAGE_FAVORITES,
       currentPages[View.Favorites] * ITEMS_PER_PAGE_FAVORITES
   );
-  const totalFavoritesPages = Math.ceil(favoriteTracks.length / ITEMS_PER_PAGE_FAVORITES);
+  const totalFavoritesPages = Math.ceil(filteredFavorites.length / ITEMS_PER_PAGE_FAVORITES);
 
-  const paginatedRadio = stationTracks.slice(
+  const paginatedRadio = filteredRadio.slice(
       (currentPages[View.Radio] - 1) * ITEMS_PER_PAGE_RADIO,
       currentPages[View.Radio] * ITEMS_PER_PAGE_RADIO
   );
-  const totalRadioPages = Math.ceil(stationTracks.length / ITEMS_PER_PAGE_RADIO);
+  const totalRadioPages = Math.ceil(filteredRadio.length / ITEMS_PER_PAGE_RADIO);
+
+  // --- Dynamic styles for search bar ---
+    const viewStyles: { [key in Exclude<View, View.EQ>]: { placeholder: string, focusRing: string } } = {
+        [View.Library]: { placeholder: 'Search Library...', focusRing: 'focus:ring-cyan-500 focus:border-cyan-500' },
+        [View.Favorites]: { placeholder: 'Search Favorites...', focusRing: 'focus:ring-pink-500 focus:border-pink-500' },
+        [View.Radio]: { placeholder: 'Search Radio...', focusRing: 'focus:ring-green-500 focus:border-green-500' },
+    };
+    const currentViewStyle = viewStyles[view as Exclude<View, View.EQ>];
 
 
   return (
     <div className="min-h-screen bg-[#121212] text-gray-200 flex flex-col font-sans">
       <audio ref={audioRef} onEnded={handleEnded} crossOrigin="anonymous" />
       <main className="flex-grow p-4 sm:p-6 md:p-8 flex flex-col mb-28">
-        <header className="mb-8">
-          <h1 className="text-4xl sm:text-5xl font-bold text-cyan-300 tracking-wider neon-text-glow-cyan">Radio Player</h1>
-          <p className="text-gray-400 mt-2">Your personal music and radio hub.</p>
+        <header className="mb-8 flex justify-between items-center">
+          <div>
+            <h1 className="text-4xl sm:text-5xl font-bold text-cyan-300 tracking-wider neon-text-glow-cyan">Radio Player</h1>
+            <p className="text-gray-400 mt-2">Your personal music and radio hub.</p>
+          </div>
+          <button onClick={openSavedStories} className="flex items-center gap-2 px-4 py-2 bg-purple-600/80 text-white rounded-lg cursor-pointer hover:bg-purple-600 transition-all duration-300 shadow-[0_0_10px_var(--neon-purple)]">
+            <Icon name="book" />
+            <span>Saved Stories</span>
+          </button>
         </header>
 
         <div className="bg-black/30 backdrop-blur-md rounded-xl p-4 sm:p-6 shadow-2xl flex-grow flex flex-col border border-cyan-400/20 shadow-[0_0_25px_rgba(0,255,255,0.2)]">
           {view !== View.EQ && (
-            <div className="flex items-center justify-between mb-6">
-              <div className="flex bg-black/30 border border-gray-700 rounded-lg p-1">
+            <div className="flex items-center justify-between mb-6 gap-4">
+              <div className="flex bg-black/30 border border-gray-700 rounded-lg p-1 flex-shrink-0">
                 <button onClick={() => changeView(View.Library)} className={`px-4 py-2 text-sm rounded-md transition-all duration-300 ${view === View.Library ? 'bg-cyan-400 shadow-[0_0_10px_var(--neon-cyan)] font-on-neon' : 'text-gray-300 hover:bg-cyan-400/20 hover:text-cyan-300'}`}>
                   Library
                 </button>
@@ -658,21 +1001,40 @@ const App: React.FC = () => {
                   Radio
                 </button>
               </div>
+               <div className="relative w-full max-w-xs">
+                    <input 
+                        type="text"
+                        placeholder={currentViewStyle?.placeholder || "Search..."}
+                        value={searchQuery}
+                        onChange={e => setSearchQuery(e.target.value)}
+                        className={`w-full bg-black/40 border border-gray-600 rounded-lg pl-4 pr-10 py-2 text-white focus:outline-none focus:ring-2 transition-all ${currentViewStyle?.focusRing}`}
+                        aria-label="Search"
+                    />
+                    {searchQuery && (
+                        <button onClick={() => setSearchQuery('')} className="absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400 hover:text-white" aria-label="Clear search">
+                            <Icon name="close" className="w-5 h-5" />
+                        </button>
+                    )}
+                </div>
                <div className="flex items-center gap-4">
-                <button onClick={() => changeView(View.EQ)} className="flex items-center gap-2 px-4 py-2 bg-purple-600/80 text-white rounded-lg cursor-pointer hover:bg-purple-600 transition-all duration-300 shadow-[0_0_10px_var(--neon-purple)]">
-                    <Icon name="settings" />
-                    <span>EQ / Amp</span>
-                </button>
-                <label className="flex items-center gap-2 px-4 py-2 bg-pink-600/80 text-white rounded-lg cursor-pointer hover:bg-pink-600 transition-all duration-300 shadow-[0_0_10px_var(--neon-pink)]">
-                    <Icon name="upload" />
-                    <span>Upload MP3s</span>
-                    <input type="file" multiple accept=".mp3" onChange={handleFileUpload} className="hidden" />
-                </label>
+                 {view === View.Radio && (
+                    <button onClick={() => setIsAddStationModalOpen(true)} className="flex items-center gap-2 px-4 py-2 bg-green-600/80 text-white rounded-lg cursor-pointer hover:bg-green-600 transition-all duration-300 shadow-[0_0_10px_var(--neon-green)] flex-shrink-0">
+                      <Icon name="plus" />
+                      <span>Add</span>
+                    </button>
+                )}
+                {view !== View.Radio && (
+                    <label className="flex items-center gap-2 px-4 py-2 bg-pink-600/80 text-white rounded-lg cursor-pointer hover:bg-pink-600 transition-all duration-300 shadow-[0_0_10px_var(--neon-pink)] flex-shrink-0">
+                        <Icon name="upload" />
+                        <span>Upload</span>
+                        <input type="file" multiple accept=".mp3" onChange={handleFileUpload} className="hidden" />
+                    </label>
+                )}
                </div>
             </div>
           )}
 
-          <div ref={scrollRef} {...dragHandlers} className="flex-grow overflow-y-auto no-scrollbar pr-2">
+          <div ref={scrollRef} onMouseDown={onMouseDown} onClickCapture={onClickCapture} className="flex-grow overflow-y-auto no-scrollbar pr-2">
             {view === View.Library && (
               <>
                 <MusicLibrary 
@@ -686,6 +1048,8 @@ const App: React.FC = () => {
                   onToggleFavorite={handleToggleFavorite}
                   currentTrackId={currentTrack?.id}
                   isPlaying={isPlaying}
+                  searchQuery={searchQuery}
+                  totalTracks={userFileTracks.length}
                 />
                 <Pagination currentPage={currentPages[View.Library]} totalPages={totalLibraryPages} onPageChange={handlePageChange(View.Library)} />
               </>
@@ -702,6 +1066,8 @@ const App: React.FC = () => {
                   onToggleFavorite={handleToggleFavorite}
                   currentTrackId={currentTrack?.id}
                   isPlaying={isPlaying}
+                  searchQuery={searchQuery}
+                  totalTracks={favoriteTracks.length}
                 />
                 <Pagination currentPage={currentPages[View.Favorites]} totalPages={totalFavoritesPages} onPageChange={handlePageChange(View.Favorites)} />
               </>
@@ -717,6 +1083,9 @@ const App: React.FC = () => {
                     }}
                     currentTrackId={currentTrack?.id}
                     isPlaying={isPlaying}
+                    onDeleteStation={handleDeleteStation}
+                    searchQuery={searchQuery}
+                    totalTracks={stationTracks.length}
                 />
                 <Pagination currentPage={currentPages[View.Radio]} totalPages={totalRadioPages} onPageChange={handlePageChange(View.Radio)} />
               </>
@@ -733,8 +1102,10 @@ const App: React.FC = () => {
                 onToggleAmp={setIsAmpEnabled}
                 isDuckingEnabled={isDuckingEnabled}
                 onToggleDucking={setIsDuckingEnabled}
+                isAiDjEnabled={isAiDjEnabled}
+                onToggleAiDj={setIsAiDjEnabled}
                 onBack={() => setView(previousView)}
-                analyserNode={analyserNodeRef.current}
+                analyserNode={isAudioContextReady ? analyserNodeRef.current : null}
               />
             )}
           </div>
@@ -753,6 +1124,19 @@ const App: React.FC = () => {
         </button>
       )}
 
+      <AddStationModal
+        isOpen={isAddStationModalOpen}
+        onClose={() => setIsAddStationModalOpen(false)}
+        onSave={handleAddStation}
+      />
+
+      <SavedStoriesModal
+        isOpen={isSavedStoriesModalOpen}
+        onClose={() => setIsSavedStoriesModalOpen(false)}
+        stories={savedStories}
+        onDeleteStory={handleDeleteStory}
+      />
+
       <SettingsPanel
         isOpen={isSettingsPanelOpen}
         onClose={() => setIsSettingsPanelOpen(false)}
@@ -760,7 +1144,18 @@ const App: React.FC = () => {
         setSystemInstruction={setSystemInstruction}
         promptTemplate={promptTemplate}
         setPromptTemplate={setPromptTemplate}
+        onOpenResetConfirmation={() => setIsResetConfirmationOpen(true)}
       />
+
+      <ConfirmationModal
+        isOpen={isResetConfirmationOpen}
+        onClose={() => setIsResetConfirmationOpen(false)}
+        onConfirm={handleResetApplication}
+        title="Reset Application?"
+      >
+        <p>Are you sure you want to proceed? This will permanently delete all your uploaded music, custom radio stations, favorites, saved stories, and audio settings.</p>
+        <p className="mt-2 font-semibold">This action cannot be undone.</p>
+      </ConfirmationModal>
 
       <StoryModal
         isOpen={isStoryModalOpen}
@@ -768,6 +1163,19 @@ const App: React.FC = () => {
         story={story}
         trackName={currentTrack?.name}
         onClose={() => setIsStoryModalOpen(false)}
+        onSave={handleSaveStory}
+        isSaved={savedStories.some(s => s.story === story && s.trackId === currentTrack?.id)}
+      />
+
+      <Visualizer
+        isOpen={isVisualizerOpen && !!currentTrack && isAudioContextReady}
+        onClose={() => setIsVisualizerOpen(false)}
+        track={currentTrack!}
+        analyserNode={analyserNodeRef.current!}
+        isPlaying={isPlaying}
+        onPlayPause={handlePlayPause}
+        onNext={handleNext}
+        onPrevious={handlePrevious}
       />
 
       {currentTrack && (
@@ -789,8 +1197,15 @@ const App: React.FC = () => {
           onToggleEq={setIsEqEnabled}
           isAmpEnabled={isAmpEnabled}
           onToggleAmp={setIsAmpEnabled}
-          analyserNode={analyserNodeRef.current}
+          analyserNode={isAudioContextReady ? analyserNodeRef.current : null}
           onGenerateStory={handleGenerateStory}
+          isVolumeDucked={isVolumeDucked}
+          isAiDjSpeaking={isAiDjSpeaking}
+          onGenerateAiDj={() => handleGenerateAiDjAnnouncement(currentTrack)}
+          isAiDjThinking={isAiDjThinking}
+          onGenerateCoverArt={handleGenerateCoverArt}
+          isGeneratingArt={isGeneratingArt}
+          onToggleVisualizer={() => setIsVisualizerOpen(true)}
         />
       )}
     </div>
